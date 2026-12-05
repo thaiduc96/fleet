@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from fleetd.main import WEB_DIR, versioned_index, web_version
+from fleetd.main import VERSIONED_ASSETS, WEB_DIR, versioned_index, web_version
 from tests.conftest import AUTH
 
 MakeClient = Callable[..., TestClient]
@@ -18,6 +18,14 @@ def short_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
 
 
+def write_dashboard(web_dir: Path, page: str) -> None:
+    """A dashboard folder with `page` as index.html and every versioned asset."""
+    (web_dir / "index.html").write_text(page)
+    for name in VERSIONED_ASSETS:
+        (web_dir / name).parent.mkdir(parents=True, exist_ok=True)
+        (web_dir / name).write_text(f"/* {name} v1 */")
+
+
 def test_index_links_assets_with_their_content_hash(make_client: MakeClient) -> None:
     c = make_client()
 
@@ -25,6 +33,21 @@ def test_index_links_assets_with_their_content_hash(make_client: MakeClient) -> 
 
     assert f'src="/static/app.js?v={short_hash(WEB_DIR / "app.js")}"' in html
     assert f'href="/static/style.css?v={short_hash(WEB_DIR / "style.css")}"' in html
+
+
+def test_index_loads_the_vendored_terminal_before_the_app(make_client: MakeClient) -> None:
+    c = make_client()
+
+    html = c.get("/").text
+
+    scripts = re.findall(r'<script src="([^"]+)"', html)
+    assert scripts == [
+        f"/static/vendor/xterm.js?v={short_hash(WEB_DIR / 'vendor/xterm.js')}",
+        f"/static/vendor/addon-fit.js?v={short_hash(WEB_DIR / 'vendor/addon-fit.js')}",
+        f"/static/vendor/addon-unicode11.js?v={short_hash(WEB_DIR / 'vendor/addon-unicode11.js')}",
+        f"/static/app.js?v={short_hash(WEB_DIR / 'app.js')}",
+    ]
+    assert f'href="/static/vendor/xterm.css?v={short_hash(WEB_DIR / "vendor/xterm.css")}"' in html
 
 
 def test_index_is_never_served_from_cache_unchecked(make_client: MakeClient) -> None:
@@ -44,10 +67,7 @@ def test_static_assets_must_be_revalidated(make_client: MakeClient) -> None:
 
 
 def test_changing_app_js_changes_its_url(tmp_path: Path) -> None:
-    page = '<link href="/static/style.css"><script src="/static/app.js"></script>'
-    (tmp_path / "index.html").write_text(page)
-    (tmp_path / "style.css").write_text("body{}")
-    (tmp_path / "app.js").write_text("old()")
+    write_dashboard(tmp_path, '<link href="/static/style.css"><script src="/static/app.js"></script>')
     before = versioned_index(tmp_path)
     (tmp_path / "app.js").write_text("new()")
 
@@ -100,10 +120,9 @@ def test_page_and_fleet_api_carry_the_same_web_version(make_client: MakeClient) 
     assert f'<meta name="fleet-web-version" content="{fleet["webVersion"]}">' in html
 
 
-@pytest.mark.parametrize("changed", ["index.html", "app.js", "style.css"])
+@pytest.mark.parametrize("changed", ["index.html", *VERSIONED_ASSETS])
 def test_changing_any_dashboard_file_changes_the_web_version(tmp_path: Path, changed: str) -> None:
-    for name in ("index.html", "app.js", "style.css"):
-        (tmp_path / name).write_text("v1")
+    write_dashboard(tmp_path, "v1")
     before = web_version(tmp_path)
     (tmp_path / changed).write_text("v2")
 
