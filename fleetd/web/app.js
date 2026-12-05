@@ -292,13 +292,7 @@ class Attachments {
         for (const [k, f] of this.files.entries()) {
             this.busyNote.textContent = `Đang tải lên ${k + 1}/${this.files.length}: ${f.name}…`;
             try {
-                const saved = obj(await api(`/api/m/${encodeURIComponent(machine)}/uploads?name=${encodeURIComponent(f.name || "file")}`, {
-                    method: "POST", headers: { [WRITE_HEADER]: "1", "Content-Type": "application/octet-stream" }, body: f,
-                }));
-                const path = str(saved.path);
-                if (!path)
-                    throw new Error("máy đích không trả về đường dẫn");
-                paths.push(path);
+                paths.push(await uploadFile(machine, f));
             }
             catch (err) {
                 if (err instanceof Unauthorized)
@@ -315,6 +309,16 @@ class Attachments {
                 this.render();
             } }, "✕"))));
     }
+}
+/** Save `f` on `machine`, where the session runs; returns its path there. */
+async function uploadFile(machine, f) {
+    const saved = obj(await api(`/api/m/${encodeURIComponent(machine)}/uploads?name=${encodeURIComponent(f.name || "file")}`, {
+        method: "POST", headers: { [WRITE_HEADER]: "1", "Content-Type": "application/octet-stream" }, body: f,
+    }));
+    const path = str(saved.path);
+    if (!path)
+        throw new Error("máy đích không trả về đường dẫn");
+    return path;
 }
 function size(bytes) {
     if (bytes < 1024)
@@ -655,7 +659,7 @@ function renderCompose(s) {
     const note = el("d-compose-note", HTMLSpanElement);
     const forceWrap = el("d-force-wrap", HTMLLabelElement);
     const openInTerminal = s.kind === "interactive" && s.pid != null;
-    form.hidden = s.stale || !s.sessionId || openInTerminal;
+    form.hidden = s.stale || !s.sessionId || openInTerminal || termView !== null;
     forceWrap.hidden = s.state !== "working" || canDrive(s);
     if (canDrive(s)) {
         note.textContent = s.state === "working" ? "Gửi thẳng vào session; Claude đọc khi xong bước đang làm." :
@@ -684,6 +688,7 @@ function renderDrawerHead() {
         extras.push(copyBtn("Copy resume", `cd ${shortPath(s.cwd)} && claude --resume ${s.sessionId}`));
     extras.push(...handoffButtons(s));
     extras.push(h("a", { href: "https://claude.ai/code", target: "_blank", rel: "noopener" }, "claude.ai/code ↗"));
+    el("d-panel", HTMLDivElement).classList.toggle("wide", termView !== null);
     const actions = el("d-actions", HTMLDivElement);
     // Every refresh rebuilds this row; keep the menu open if the user had opened it.
     const isMenuOpen = actions.querySelector("details.more")?.open ?? false;
@@ -793,6 +798,15 @@ function stopLive() {
 async function loadTab() {
     if (!drawer)
         return;
+    if (drawer.tab === "logs" && canLiveTerminal(drawer.row)) {
+        stopLive();
+        showTerminal(drawer.row);
+        return;
+    }
+    if (termView) {
+        closeTerminal();
+        renderDrawerHead(); // the compose box and mode picker come back
+    }
     const key = liveKey(drawer.row, drawer.tab);
     if (live?.key !== key) {
         stopLive();
@@ -929,12 +943,13 @@ function renderConversation(cur, toBottom) {
 const DRAWER_ENTRY = { fleetDrawer: true };
 const isDrawerEntry = (state) => obj(state).fleetDrawer === true;
 function openDrawer(row) {
-    if (drawer && liveKey(drawer.row, drawer.tab) !== liveKey(row, "transcript"))
+    const tab = preferredTab(row);
+    if (drawer && liveKey(drawer.row, drawer.tab) !== liveKey(row, tab))
         stopLive(); // no stale model/tokens in the head
     if (!isDrawerEntry(history.state))
         history.pushState(DRAWER_ENTRY, "");
     resetSwipe(); // a swipe still settling must not leave the new session off screen
-    drawer = { row, tab: "transcript" };
+    drawer = { row, tab };
     el("drawer", HTMLDivElement).hidden = false;
     renderDrawerHead();
     void loadTab();
@@ -949,6 +964,7 @@ function closeDrawer() {
 function hideDrawer() {
     drawer = null;
     stopLive();
+    closeTerminal();
     messageFiles?.clear();
     el("drawer", HTMLDivElement).hidden = true;
     resetSwipe();
@@ -1271,7 +1287,7 @@ let controlSig = "";
 function renderControl() {
     const box = el("d-control", HTMLDivElement);
     const s = drawer?.row;
-    if (!s || !canDrive(s)) {
+    if (!s || !canDrive(s) || termView) {
         box.hidden = true;
         box.replaceChildren();
         controlSig = "";
@@ -1301,6 +1317,421 @@ function renderControl() {
     box.hidden = false;
     const problem = live?.screenError ? [h("span", { class: "muted" }, "Không đọc được màn hình")] : [];
     box.replaceChildren(h("label", { class: "mode" }, "Mode", sel), esc, ...problem);
+}
+// ---------------------------------------------------------------- live terminal (Terminal tab)
+// Like an iTerm tab on the session. While this tab shows, fleetd keeps `claude attach`
+// open (fleetd/terminal.py) and streams what Claude Code draws as server-sent events,
+// read with fetch so that a refusal keeps its status and reason. Every key typed here
+// goes to the session as it is (Ctrl+Z aside); keys typed while one request is in
+// flight follow together in the next, in order.
+const MIN_TERMINAL_API = 10;
+const KEYS_CHUNK = 16000; // a long paste goes in pieces, under fleetd's MAX_KEYS_CHARS
+const RETRY_MS = [500, 1000, 2000, 4000, 8000];
+const RESIZE_DEBOUNCE_MS = 120;
+// A page out of sight lets go of its attach, or a frozen page (iPhone app in the background,
+// back/forward cache) would hold it open. A desktop tab gets a minute for a quick look elsewhere.
+const HIDDEN_GRACE_MS = 60_000;
+const SHIFT_ENTER = "\x1b\r"; // Meta+Enter: a new line in Claude Code's prompt, as in iTerm after /terminal-setup
+const TAB_KEY = "fleet.tab";
+const TERM_FONT = 'Menlo, "SF Mono", Monaco, monospace';
+const TERM_FONT_PX = 13;
+const TERM_FONT_PX_PHONE = 11; // about 54 columns on a 390-point iPhone
+const TERM_THEME = {
+    background: "#15171c", foreground: "#e3e5e8", cursor: "#e3e5e8", cursorAccent: "#15171c", selectionBackground: "#3b4a66",
+};
+/** Cursor keys as the terminal currently expects them (DECCKM switches ESC [ to ESC O). */
+const arrowKey = (t, code) => `\x1b${t.modes.applicationCursorKeysMode ? "O" : "["}${code}`;
+/** Keys a phone keyboard lacks, in a bar under the terminal. */
+const KEY_BAR = [
+    { label: "esc", title: "Esc: ngắt Claude, đóng menu", keys: () => "\x1b" },
+    { label: "⇧⇥", title: "Shift+Tab: đổi mode", keys: () => "\x1b[Z" },
+    { label: "⇥", title: "Tab", keys: () => "\t" },
+    { label: "↑", title: "Mũi tên lên", keys: (t) => arrowKey(t, "A") },
+    { label: "↓", title: "Mũi tên xuống", keys: (t) => arrowKey(t, "B") },
+    { label: "←", title: "Mũi tên trái", keys: (t) => arrowKey(t, "D") },
+    { label: "→", title: "Mũi tên phải", keys: (t) => arrowKey(t, "C") },
+    { label: "^C", title: "Ctrl+C", keys: () => "\x03" },
+    { label: "⏎", title: "Enter", keys: () => "\r" },
+];
+const TERM_STATE_TEXT = {
+    connecting: "Đang mở terminal…", live: "", retrying: "Mất kết nối, đang nối lại…",
+    paused: "Đã ngắt khi rời trang; quay lại để nối tiếp.",
+    ended: "Session đã dừng hoặc không còn chạy nền.", failed: "Không mở được terminal.",
+};
+/** A running background session on a Fleet new enough for the live terminal. */
+const canLiveTerminal = (s) => canDrive(s) && apiLevelOf(s.machine) >= MIN_TERMINAL_API;
+/** The tab a session opens on: the live terminal where there is one, unless the user last chose the conversation. */
+const preferredTab = (s) => (canLiveTerminal(s) && store.get(TAB_KEY, "logs") === "logs" ? "logs" : "transcript");
+/** One server-sent event ("event: …\ndata: {…}"); null for a keepalive comment. */
+function parseStreamEvent(block) {
+    let name = "", data = "";
+    for (const line of block.split("\n")) {
+        if (line.startsWith("event: "))
+            name = line.slice(7);
+        else if (line.startsWith("data: "))
+            data += line.slice(6);
+    }
+    if (!name)
+        return null;
+    try {
+        return { name, data: obj(JSON.parse(data || "{}")) };
+    }
+    catch {
+        return null; // damaged event: skipped like a keepalive, the next redraw repaints
+    }
+}
+/** The next piece of a long paste, never cutting an emoji (a surrogate pair) in two. */
+function nextKeys(queued) {
+    if (queued.length <= KEYS_CHUNK)
+        return queued;
+    const code = queued.charCodeAt(KEYS_CHUNK - 1);
+    return queued.slice(0, code >= 0xd800 && code <= 0xdbff ? KEYS_CHUNK - 1 : KEYS_CHUNK);
+}
+/** A path typed the way iTerm types a dropped file: shell characters escaped. */
+const typedPath = (path) => path.replace(/([\s\\'"()&;$`!*?[\]{}<>|#~])/g, "\\$1");
+class TerminalView {
+    machine;
+    id;
+    root;
+    screen;
+    status;
+    term;
+    fit = new FitAddon.FitAddon();
+    resizeObserver;
+    state = "connecting";
+    termId = null;
+    abort = null;
+    queued = "";
+    sending = false;
+    retries = 0;
+    retryTimer = 0;
+    hideTimer = 0;
+    resizeTimer = 0;
+    fitFrame = 0;
+    disposed = false;
+    constructor(machine, id) {
+        this.machine = machine;
+        this.id = id;
+        this.term = new Terminal({
+            fontFamily: TERM_FONT, fontSize: isTouchScreen() ? TERM_FONT_PX_PHONE : TERM_FONT_PX, lineHeight: 1.1, cursorBlink: true,
+            theme: TERM_THEME, scrollback: 2000, allowProposedApi: true, macOptionClickForcesSelection: true,
+        });
+        this.term.loadAddon(this.fit);
+        this.term.loadAddon(new Unicode11Addon.Unicode11Addon());
+        this.term.unicode.activeVersion = "11"; // emoji and CJK widths as Claude Code counts them
+        this.term.onData((data) => { this.type(data); });
+        this.term.onResize(() => { this.resizeSoon(); });
+        this.term.attachCustomKeyEventHandler((e) => this.onKey(e));
+        this.screen = h("div", { class: "term-screen" });
+        this.status = h("div", { class: "term-status", role: "status", "aria-live": "polite" });
+        this.root = h("div", { class: "term" }, this.screen, this.status, isTouchScreen() ? this.keyBar() : null);
+        this.resizeObserver = new ResizeObserver(() => { this.fitSoon(); });
+        this.wireFiles();
+    }
+    get key() { return `${this.machine}/${this.id}`; }
+    get base() { return `${mpath(this.machine)}/${encodeURIComponent(this.id)}/terminal`; }
+    /** Show it in `parent` and connect. */
+    mount(parent) {
+        parent.replaceChildren(this.root);
+        this.term.open(this.screen);
+        // The session has one size for all its viewers (the last to resize wins): take it back on focus.
+        this.term.textarea?.addEventListener("focus", () => { void this.postSize(); });
+        this.fit.fit();
+        this.resizeObserver.observe(this.screen);
+        window.visualViewport?.addEventListener("resize", this.fitToKeyboard);
+        window.visualViewport?.addEventListener("scroll", this.fitToKeyboard);
+        void this.connect();
+    }
+    /** ↻: a fresh attach, which redraws the whole screen. */
+    reconnect() {
+        this.retries = 0;
+        void this.connect();
+    }
+    /** The page went out of sight: let go of the attach, at once on a phone, after HIDDEN_GRACE_MS elsewhere. */
+    hide() {
+        clearTimeout(this.hideTimer);
+        if (isTouchScreen())
+            this.pause(); // iOS may freeze the page before any timer runs
+        else
+            this.hideTimer = window.setTimeout(() => { this.pause(); }, HIDDEN_GRACE_MS);
+    }
+    /** Close the stream (fleetd closes the attach) until `wake`. */
+    pause() {
+        clearTimeout(this.hideTimer);
+        clearTimeout(this.retryTimer);
+        this.abort?.abort();
+        this.abort = null;
+        this.termId = null;
+        this.show("paused");
+    }
+    /** In sight again: reconnect if the stream was let go or dropped, else take the size back. */
+    wake() {
+        clearTimeout(this.hideTimer);
+        if (this.state === "live")
+            void this.postSize();
+        else if (this.state === "retrying" || this.state === "paused")
+            this.reconnect();
+    }
+    owns(target) {
+        return target instanceof Node && this.root.contains(target);
+    }
+    dispose() {
+        this.disposed = true;
+        this.abort?.abort(); // fleetd sees the viewer leave and closes the attach
+        clearTimeout(this.retryTimer);
+        clearTimeout(this.hideTimer);
+        clearTimeout(this.resizeTimer);
+        cancelAnimationFrame(this.fitFrame);
+        this.resizeObserver.disconnect();
+        window.visualViewport?.removeEventListener("resize", this.fitToKeyboard);
+        window.visualViewport?.removeEventListener("scroll", this.fitToKeyboard);
+        const panel = el("d-panel", HTMLDivElement);
+        panel.style.height = "";
+        panel.style.marginTop = "";
+        this.term.dispose();
+    }
+    // ------------------------------------------------------------ output
+    async connect() {
+        clearTimeout(this.retryTimer);
+        this.abort?.abort();
+        const abort = new AbortController();
+        this.abort = abort;
+        this.termId = null;
+        this.show(this.retries ? "retrying" : "connecting");
+        try {
+            const size = new URLSearchParams({ cols: String(this.term.cols), rows: String(this.term.rows) });
+            const r = await fetch(`${this.base}?${size.toString()}`, { credentials: "same-origin", signal: abort.signal });
+            if (r.status === 401) {
+                showLogin();
+                return;
+            }
+            if (!r.ok || !r.body) {
+                await this.refused(r);
+                return;
+            }
+            await this.read(r.body);
+            if (this.abort === abort && this.state !== "ended")
+                this.retryLater("mất kết nối");
+        }
+        catch (e) {
+            if (abort.signal.aborted)
+                return; // closed, or replaced by a newer connection
+            this.retryLater(e instanceof Error ? e.message : String(e));
+        }
+    }
+    /** fleetd said no: 409 not running in the background, 429 too many terminals; 5xx a peer that did not answer. */
+    async refused(r) {
+        const reason = str(obj(await r.json().catch(() => null)).detail) ?? `${r.status} ${r.statusText}`;
+        if (r.status >= 500)
+            this.retryLater(reason);
+        else
+            this.show("failed", reason);
+    }
+    retryLater(reason) {
+        if (this.disposed)
+            return;
+        const wait = RETRY_MS[Math.min(this.retries, RETRY_MS.length - 1)] ?? RETRY_MS[0];
+        this.retries++;
+        this.show("retrying", `${TERM_STATE_TEXT.retrying} (${reason})`);
+        this.retryTimer = window.setTimeout(() => { void this.connect(); }, wait);
+    }
+    async read(body) {
+        const reader = body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done)
+                return;
+            buffer += decoder.decode(value, { stream: true });
+            for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
+                const event = parseStreamEvent(buffer.slice(0, end));
+                buffer = buffer.slice(end + 2);
+                if (event)
+                    this.onEvent(event);
+            }
+        }
+    }
+    onEvent(e) {
+        switch (e.name) {
+            case "ready":
+                this.retries = 0;
+                this.term.reset(); // the new attach redraws the whole screen
+                // Focus first: the attach already has our size, so the focus handler has no size to take back.
+                if (!isTouchScreen())
+                    this.term.focus();
+                this.termId = str(e.data.term);
+                this.show("live");
+                void this.flush();
+                return;
+            case "out":
+                this.term.write(str(e.data.data) ?? "");
+                return;
+            case "exit":
+                this.show("ended");
+                void refresh();
+                return;
+        }
+    }
+    show(state, note) {
+        this.state = state;
+        const stuck = state === "ended" || state === "failed";
+        this.status.hidden = state === "live";
+        this.status.classList.toggle("stuck", stuck);
+        this.status.replaceChildren(h("span", {}, note ?? TERM_STATE_TEXT[state]), ...(stuck ? [
+            h("button", { type: "button", onclick: () => { this.reconnect(); } }, "Mở lại"),
+            h("button", { type: "button", onclick: () => { selectTab("transcript"); } }, "Xem hội thoại"),
+        ] : []));
+    }
+    // ------------------------------------------------------------ input
+    type(data) {
+        this.queued += data;
+        void this.flush();
+    }
+    async flush() {
+        const termId = this.termId;
+        if (this.sending || !termId || !this.queued)
+            return;
+        const data = nextKeys(this.queued);
+        this.queued = this.queued.slice(data.length);
+        this.sending = true;
+        try {
+            await send("POST", `${this.base}/${encodeURIComponent(termId)}`, { input: { action: "keys", data } });
+        }
+        catch (err) {
+            if (!(err instanceof Unauthorized))
+                toast(`Không gửi được phím: ${err instanceof Error ? err.message : String(err)}`, true);
+        }
+        finally {
+            this.sending = false;
+        }
+        void this.flush();
+    }
+    /** Shift+Enter starts a new line in the prompt instead of sending it. */
+    onKey(e) {
+        const shiftEnter = e.key === "Enter" && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
+        if (!shiftEnter)
+            return true;
+        if (e.type === "keydown") {
+            e.preventDefault();
+            this.type(SHIFT_ENTER);
+        }
+        return false;
+    }
+    keyBar() {
+        return h("div", { class: "term-keys", role: "toolbar", "aria-label": "Phím terminal" }, KEY_BAR.map((k) => {
+            const b = h("button", { type: "button", title: k.title, "aria-label": k.title }, k.label);
+            // Pressed on touch, not on click, and without taking focus: the phone keyboard stays open.
+            b.addEventListener("touchstart", (e) => { e.preventDefault(); this.type(k.keys(this.term)); }, { passive: false });
+            b.addEventListener("click", () => { this.type(k.keys(this.term)); });
+            return b;
+        }));
+    }
+    /** Files dropped or pasted on the terminal: saved on the session's machine and their paths typed, as iTerm does. */
+    wireFiles() {
+        this.root.addEventListener("paste", (e) => {
+            const files = e.clipboardData?.files;
+            if (!files?.length)
+                return;
+            e.preventDefault();
+            e.stopPropagation(); // a copied image also carries its name as text
+            void this.typePaths([...files]);
+        }, true);
+        this.root.addEventListener("dragover", (e) => {
+            if (!e.dataTransfer?.types.includes("Files"))
+                return;
+            e.preventDefault();
+            this.root.classList.add("dropping");
+        });
+        this.root.addEventListener("dragleave", () => { this.root.classList.remove("dropping"); });
+        this.root.addEventListener("drop", (e) => {
+            this.root.classList.remove("dropping");
+            if (!e.dataTransfer?.files.length)
+                return;
+            e.preventDefault();
+            void this.typePaths([...e.dataTransfer.files]);
+        });
+    }
+    async typePaths(files) {
+        const tooBig = files.find((f) => f.size > MAX_UPLOAD_BYTES);
+        if (tooBig) {
+            toast(`"${tooBig.name}" quá lớn (${size(tooBig.size)}, tối đa ${size(MAX_UPLOAD_BYTES)}).`, true);
+            return;
+        }
+        toast(`Đang tải lên ${files.length} file…`);
+        try {
+            const paths = [];
+            for (const f of files)
+                paths.push(await uploadFile(this.machine, f));
+            this.type(`${paths.map(typedPath).join(" ")} `);
+        }
+        catch (err) {
+            if (!(err instanceof Unauthorized))
+                toast(`Tải lên thất bại: ${err instanceof Error ? err.message : String(err)}`, true);
+        }
+    }
+    // ------------------------------------------------------------ size
+    fitSoon() {
+        cancelAnimationFrame(this.fitFrame);
+        this.fitFrame = requestAnimationFrame(() => { if (!this.disposed)
+            this.fit.fit(); });
+    }
+    resizeSoon() {
+        clearTimeout(this.resizeTimer);
+        this.resizeTimer = window.setTimeout(() => { void this.postSize(); }, RESIZE_DEBOUNCE_MS);
+    }
+    /** Our size to fleetd, which also redraws the session at it. */
+    async postSize() {
+        const termId = this.termId;
+        if (!termId)
+            return; // the next connect sends the size
+        try {
+            await send("POST", `${this.base}/${encodeURIComponent(termId)}`, { input: { action: "resize", cols: this.term.cols, rows: this.term.rows } });
+        }
+        catch (err) {
+            if (!(err instanceof Unauthorized))
+                toast(`Không đổi được cỡ terminal: ${err instanceof Error ? err.message : String(err)}`, true);
+        }
+    }
+    /** iOS shrinks only the visual viewport for the keyboard: fit the panel to it, so Claude's prompt stays in view. */
+    fitToKeyboard = () => {
+        const vv = window.visualViewport;
+        if (!vv || !isTouchScreen())
+            return;
+        const panel = el("d-panel", HTMLDivElement);
+        panel.style.height = `${vv.height}px`;
+        panel.style.marginTop = `${vv.offsetTop}px`;
+    };
+}
+let termView = null;
+/** The Terminal tab of a session with a live terminal: open it, or reconnect the one showing. */
+function showTerminal(s) {
+    if (termView?.key === `${s.machine}/${s.id}`) {
+        termView.reconnect();
+        return;
+    }
+    closeTerminal();
+    termView = new TerminalView(s.machine, s.id);
+    renderDrawerHead(); // wide panel, no compose box: the terminal then fits the room it will really have
+    const body = el("d-body", HTMLDivElement);
+    body.classList.add("terminal-mode");
+    termView.mount(body);
+}
+function closeTerminal() {
+    if (!termView)
+        return;
+    termView.dispose();
+    termView = null;
+    el("d-body", HTMLDivElement).classList.remove("terminal-mode");
+}
+/** A tab chosen by the user, remembered for the next session opened. */
+function selectTab(tab) {
+    if (!drawer)
+        return;
+    store.set(TAB_KEY, tab);
+    drawer.tab = tab;
+    renderDrawerHead();
+    void loadTab();
 }
 // ---------------------------------------------------------------- new session modal
 function openNewSession() {
@@ -1555,11 +1986,8 @@ function wire() {
     for (const b of document.querySelectorAll(".tabs button")) {
         b.addEventListener("click", () => {
             const tab = b.dataset.tab;
-            if (!drawer || (tab !== "transcript" && tab !== "logs"))
-                return;
-            drawer.tab = tab;
-            renderDrawerHead();
-            void loadTab();
+            if (tab === "transcript" || tab === "logs")
+                selectTab(tab);
         });
     }
     el("new-session", HTMLButtonElement).addEventListener("click", openNewSession);
@@ -1573,7 +2001,7 @@ function wire() {
     hist.addEventListener("change", () => { store.set("fleet.history", hist.checked ? "1" : "0"); render(); });
     el("notify", HTMLButtonElement).addEventListener("click", () => { void enableNotifications(); });
     document.addEventListener("keydown", (e) => {
-        if (e.key !== "Escape")
+        if (e.key !== "Escape" || termView?.owns(e.target))
             return;
         if (document.querySelector("details.more[open]"))
             closeMoreMenus();
@@ -1585,11 +2013,19 @@ function wire() {
             closeDrawer();
     });
     document.addEventListener("visibilitychange", () => {
-        if (document.hidden || !timer)
+        if (document.hidden) {
+            termView?.hide();
+            return;
+        }
+        if (!timer)
             return;
         void refresh();
         void pollLive(); // back from the background (iPhone): catch up at once
+        termView?.wake();
     });
+    window.addEventListener("pagehide", () => { termView?.pause(); }); // into the back/forward cache, or gone
+    window.addEventListener("pageshow", (e) => { if (e.persisted)
+        termView?.wake(); });
 }
 wire();
 start();

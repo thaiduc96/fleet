@@ -92,7 +92,8 @@ TerminalId = Annotated[str, PathParam(pattern=TERMINAL_ID_PATTERN)]  # also goes
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 PEER_SILENCE_SEC = KEEPALIVE_SEC * 3  # a peer's live terminal sends a keepalive every KEEPALIVE_SEC
 WEB_DIR = Path(__file__).resolve().parent / "web"
-VERSIONED_ASSETS = ("app.js", "style.css")
+VERSIONED_ASSETS = ("app.js", "style.css", "vendor/xterm.js", "vendor/addon-fit.js",
+                    "vendor/addon-unicode11.js", "vendor/xterm.css")
 NO_CACHE = {"Cache-Control": "no-cache"}
 SCREEN_TIMEOUT = 30.0  # a peer attaches to the session and waits for the TUI to settle
 INPUT_TIMEOUT = 180.0  # worst case: waiting for the session lock, then two full mode cycles
