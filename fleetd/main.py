@@ -21,9 +21,11 @@ from urllib.parse import urlencode
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import Path as PathParam
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 from starlette.types import Scope
 
 from fleetd import API_LEVEL, auth, config, snapshot, system
@@ -34,6 +36,7 @@ from fleetd.claude_cli import ID_RE, ClaudeCLI, CLIError
 from fleetd.folders import list_folders_in_time
 from fleetd.handoff import Git, Handoff, run_git
 from fleetd.models import (
+    TERMINAL_ID_PATTERN,
     ActionResult,
     Awake,
     AwakeBody,
@@ -62,6 +65,9 @@ from fleetd.models import (
     SessionScreen,
     SessionState,
     SettingsBody,
+    TerminalInputBody,
+    TerminalKeys,
+    TerminalSize,
     Transcript,
     UpdateResult,
     Upload,
@@ -75,12 +81,16 @@ from fleetd.peers import (
     response_detail,
 )
 from fleetd.state import StateFile
+from fleetd.terminal import KEEPALIVE_SEC, Terminals
 from fleetd.transcripts import TranscriptIndex, conversation
 from fleetd.transcripts import version as transcript_version
 from fleetd.uploads import MAX_UPLOAD_BYTES, Uploads
 
 M = TypeVar("M", bound=BaseModel)
 UploadName = Annotated[str, Query(min_length=1, max_length=255)]
+TerminalId = Annotated[str, PathParam(pattern=TERMINAL_ID_PATTERN)]  # also goes into a peer's URL
+SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+PEER_SILENCE_SEC = KEEPALIVE_SEC * 3  # a peer's live terminal sends a keepalive every KEEPALIVE_SEC
 WEB_DIR = Path(__file__).resolve().parent / "web"
 VERSIONED_ASSETS = ("app.js", "style.css")
 NO_CACHE = {"Cache-Control": "no-cache"}
@@ -158,7 +168,8 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
                git: Git = run_git,
                app_version: str | None = None,
                wall_clock: Callable[[], float] = time.time,
-               attacher: Attacher | None = None) -> FastAPI:
+               attacher: Attacher | None = None,
+               terminals: Terminals | None = None) -> FastAPI:
     cfg = cfg or _config_from_env()
     token = token or auth.load_token(cfg.token)
     # Set by Fleet.app when it launches fleetd; absent for the old LaunchAgent install.
@@ -167,6 +178,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     idx = TranscriptIndex(cfg.claude_home)
     actions = Actions(cli, idx, cfg.user_home, clock=clock, sleep=sleep)
     attacher = attacher or Attacher.for_cli(cfg.claude_bin)
+    terminals = terminals or Terminals.for_cli(cfg.claude_bin)
     handoff = Handoff(cfg.claude_home, idx, cfg.user_home, cfg.machine, git=git)
     try:
         default_mode = AwakeMode(cfg.keep_awake)
@@ -392,6 +404,61 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
         mine, others = await asyncio.gather(asyncio.to_thread(local_snap), peers().all())
         return Fleet(self_machine=cfg.machine, machines=[mine, *others], web_version=page_version)
 
+    # ---- live terminal (fleetd/terminal.py): the session's own screen, like an iTerm tab ----
+    async def open_terminal(ident: str, size: TerminalSize) -> StreamingResponse:
+        short_id, _ = await asyncio.to_thread(actions.live_background, ident)
+        term = await asyncio.to_thread(terminals.open, ident, short_id, size)
+
+        async def release() -> None:  # async: Terminals.release must run on the event loop
+            terminals.release(term)
+
+        # The stream releases the terminal when it ends. Starlette also runs `background` after
+        # a viewer disconnects, which covers one gone before the stream's first byte.
+        return StreamingResponse(terminals.stream(term), media_type="text/event-stream",
+                                 headers=SSE_HEADERS, background=BackgroundTask(release))
+
+    def terminal_input(ident: str, term_id: str, body: TerminalInputBody) -> ActionResult:
+        term = terminals.get(ident, term_id)
+        if isinstance(body.input, TerminalKeys):
+            term.type_keys(body.input.data)
+        else:
+            term.resize(body.input)
+        return ActionResult(action=body.input.action, id=term.short_id)
+
+    @app.get("/api/sessions/{ident}/terminal", dependencies=[Depends(require)])
+    async def session_terminal(ident: str, size: Annotated[TerminalSize, Query()]) -> StreamingResponse:
+        return await open_terminal(ident, size)
+
+    @app.post("/api/sessions/{ident}/terminal/{term_id}", dependencies=[Depends(require_write)])
+    def session_terminal_input(ident: str, term_id: TerminalId, body: TerminalInputBody) -> ActionResult:
+        return terminal_input(ident, term_id, body)
+
+    # Before the generic /api/m/{machine}/sessions/{ident}/{what} below, which would take it.
+    @app.get("/api/m/{machine}/sessions/{ident}/terminal", dependencies=[Depends(require)])
+    async def m_terminal(machine: str, ident: str, size: Annotated[TerminalSize, Query()]) -> Response:
+        check_id(ident)
+        if machine == cfg.machine:
+            return await open_terminal(ident, size)
+        if machine not in peers().peers:
+            raise HTTPException(404, f"unknown machine {machine}")
+        path = f"/api/sessions/{ident}/terminal?{urlencode(size.model_dump())}"
+        try:
+            r = await peers().stream(machine, path, silence=PEER_SILENCE_SEC)
+        except httpx.HTTPError as e:
+            raise peer_failure(machine, e) from e
+        if r.status_code >= 400:
+            await r.aread()
+            return relay(machine, r)
+        return StreamingResponse(r.aiter_bytes(), media_type="text/event-stream", headers=SSE_HEADERS,
+                                 background=BackgroundTask(r.aclose))  # also after the viewer left
+
+    @app.post("/api/m/{machine}/sessions/{ident}/terminal/{term_id}", dependencies=[Depends(require_write)])
+    async def m_terminal_input(machine: str, ident: str, term_id: TerminalId,
+                               body: TerminalInputBody) -> Response:
+        check_id(ident)
+        return await on_machine(machine, "POST", f"/api/sessions/{ident}/terminal/{term_id}",
+                                lambda: terminal_input(ident, term_id, body), body)
+
     @app.get("/api/m/{machine}/sessions/{ident}/{what}", dependencies=[Depends(require)])
     async def per_machine(machine: str, ident: str, what: str, limit: int = 60,
                           since: str | None = None) -> Response:
@@ -437,10 +504,19 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     # ---- the session's own terminal (answer menus, mode, esc, typing) -----
     def read_screen(ident: str) -> SessionScreen:
         short_id, _ = actions.live_background(ident)
-        return attacher.screen(short_id)
+        try:
+            return attacher.screen(short_id)
+        finally:
+            terminals.refit(short_id)  # the one-shot attach resized the session
 
     def send_input(ident: str, body: SessionInputBody) -> SessionScreen:
         short_id, state = actions.live_background(ident)
+        try:
+            return press(short_id, state, body)
+        finally:
+            terminals.refit(short_id)  # the one-shot attach resized the session
+
+    def press(short_id: str, state: SessionState, body: SessionInputBody) -> SessionScreen:
         match body.input.action:
             case "choose":
                 i = body.input

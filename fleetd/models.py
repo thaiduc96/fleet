@@ -421,6 +421,32 @@ class SessionInputBody(ApiModel):
     input: ChooseInput | KeyInput | ModeInput | TypeInput = Field(discriminator="action")
 
 
+TERMINAL_ID_PATTERN = r"^[A-Za-z0-9_-]{16,64}$"
+MAX_KEYS_CHARS = 65536  # one paste; the dashboard splits longer ones
+
+
+class TerminalSize(ApiModel):
+    """A live terminal's size, as the dashboard's xterm.js fits it to the window."""
+
+    cols: int = Field(ge=20, le=400)
+    rows: int = Field(ge=5, le=200)
+
+
+class TerminalKeys(ApiModel):
+    """Raw keys typed into a live terminal, passed to the session as they are."""
+
+    action: Literal["keys"]
+    data: str = Field(min_length=1, max_length=MAX_KEYS_CHARS)
+
+
+class TerminalResize(TerminalSize):
+    action: Literal["resize"]
+
+
+class TerminalInputBody(ApiModel):
+    input: TerminalKeys | TerminalResize = Field(discriminator="action")
+
+
 class Upload(ApiModel):
     """A file attached from the dashboard, saved on the machine that runs the session."""
 
