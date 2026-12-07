@@ -16,6 +16,7 @@ from fleetd.attach import Attacher
 from fleetd.claude_cli import ClaudeCLI, CLIError
 from fleetd.main import create_app
 from fleetd.models import Awake, Battery, Health
+from fleetd.terminal import Terminals
 
 SID = "558c6df2-236b-4346-b459-524522eae490"
 HIST_SID = "db2a212b-0306-457d-a6cd-2735c5483264"
@@ -232,7 +233,7 @@ def make_client(claude_home: Path, tmp_path: Path, user_home: Path) -> Iterator[
               fake: FakeClaude | None = None, procs: FakeProcs | None = None,
               keep_awake: str = "off", git: Callable[..., str | None] = no_git,
               app_version: str | None = None, attacher: Attacher | None = None,
-              **fake_kw: object) -> TestClient:
+              terminals: Terminals | None = None, **fake_kw: object) -> TestClient:
         cfg = config.Config(machine="home", label="🏠 Nhà", claude_home=claude_home,
                             peers=peers, home=tmp_path / "fleet", user_home=user_home,
                             keep_awake=keep_awake)
@@ -241,7 +242,7 @@ def make_client(claude_home: Path, tmp_path: Path, user_home: Path) -> Iterator[
                          peer_http=httpx.AsyncClient(transport=httpx.MockTransport(peer_handler)),
                          clock=clock, sleep=clock.sleep, spawn=procs or FakeProcs(),
                          health_fn=fake_health, git=git, app_version=app_version,
-                         attacher=attacher)
+                         attacher=attacher, terminals=terminals)
         client = TestClient(app)
         client.__enter__()
         clients.append(client)

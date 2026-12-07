@@ -270,6 +270,15 @@ class PeerClient:
             return await self.client.get(f"{self._peer(machine).url}{path}")
         return await self.client.get(f"{self._peer(machine).url}{path}", timeout=timeout)
 
+    async def stream(self, machine: str, path: str, silence: float) -> httpx.Response:
+        """Open a streamed GET (a live terminal); the caller reads and closes the response.
+
+        `silence`: the longest wait for the next bytes before the peer counts as gone.
+        """
+        request = self.client.build_request("GET", f"{self._peer(machine).url}{path}",
+                                            timeout=httpx.Timeout(READ_TIMEOUT, read=silence))
+        return await self.client.send(request, stream=True)
+
     async def request(self, machine: str, method: str, path: str,
                       json_body: dict[str, object] | None = None,
                       timeout: float = WRITE_TIMEOUT) -> httpx.Response:

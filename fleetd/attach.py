@@ -25,7 +25,7 @@ import struct
 import termios
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
@@ -67,33 +67,58 @@ class Tty(Protocol):
 
 
 class AttachProcess:
-    """`claude attach <id>` in a pseudo-terminal of COLS x ROWS."""
+    """`claude attach <id>` in a pseudo-terminal of `cols` x `rows`.
 
-    def __init__(self, claude_bin: str, short_id: str) -> None:
+    `extra_env` is added to fleetd's environment, e.g. TERM for a terminal that shows colours.
+    """
+
+    def __init__(self, claude_bin: str, short_id: str, cols: int = COLS, rows: int = ROWS,
+                 extra_env: Mapping[str, str] | None = None) -> None:
+        argv = [claude_bin, "attach", short_id]
+        env = {**os.environ, **(extra_env or {})}  # built before fork: the child only execs
         pid, fd = pty.fork()
         if pid == 0:  # child: become the attach client
             try:
-                os.execvp(claude_bin, [claude_bin, "attach", short_id])
+                os.execvpe(claude_bin, argv, env)
             finally:
                 os._exit(127)
         self.pid, self.fd = pid, fd
         try:
-            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+            self._set_size(cols, rows)
         except OSError:
             self.close()  # never leave the child or the fd behind
             raise
 
+    def _set_size(self, cols: int, rows: int) -> None:
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def resize(self, cols: int, rows: int) -> None:
+        """Set the size and make the client redraw at it, even when the size did not change.
+
+        The kernel signals only a change, but a session's clients share one screen size
+        (the last to attach or resize wins), so a viewer may need to take it back.
+        """
+        self._set_size(cols, rows)
+        try:
+            os.kill(self.pid, signal.SIGWINCH)
+        except ProcessLookupError:  # already exited: nothing left to redraw, its reader sees the end
+            log.debug("attach client %s already exited", self.pid)
+
     def read(self, timeout: float) -> bytes:
         ready, _, _ = select.select([self.fd], [], [], timeout)
-        if not ready:
-            return b""
+        return self.read_ready() if ready else b""
+
+    def read_ready(self) -> bytes:
+        """One read of a readable fd; b"" once the client exited."""
         try:
             return os.read(self.fd, 65536)
         except OSError:  # EIO: the client exited
             return b""
 
     def write(self, data: bytes) -> None:
-        os.write(self.fd, data)
+        view = memoryview(data)
+        while view:  # a long paste can take several writes
+            view = view[os.write(self.fd, view):]
 
     def close(self) -> None:
         # SIGHUP like a closed terminal; `claude attach` sometimes ignores it inside a text field.
