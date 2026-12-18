@@ -1332,6 +1332,9 @@ const RESIZE_DEBOUNCE_MS = 120;
 // back/forward cache) would hold it open. A desktop tab gets a minute for a quick look elsewhere.
 const HIDDEN_GRACE_MS = 60_000;
 const SHIFT_ENTER = "\x1b\r"; // Meta+Enter: a new line in Claude Code's prompt, as in iTerm after /terminal-setup
+const BACKSPACE = "\x7f"; // what xterm.js sends for the Backspace key
+const REPLACE_TEXT = "insertReplacementText";
+const IME_KEY_CODE = 229; // a key an input method took; xterm.js tests keyCode for it the same way
 const TAB_KEY = "fleet.tab";
 const TERM_FONT = 'Menlo, "SF Mono", Monaco, monospace';
 const TERM_FONT_PX = 13;
@@ -1387,6 +1390,15 @@ function nextKeys(queued) {
     const code = queued.charCodeAt(KEYS_CHUNK - 1);
     return queued.slice(0, code >= 0xd800 && code <= 0xdbff ? KEYS_CHUNK - 1 : KEYS_CHUNK);
 }
+/** Keys that turn a line ending in `before` into one ending in `after`: Backspace over what changed, then the new text. */
+function retypeKeys(before, after) {
+    const was = [...before]; // by code point, so an emoji is erased with one Backspace
+    const now = [...after];
+    let kept = 0;
+    while (kept < was.length && kept < now.length && was[kept] === now[kept])
+        kept++;
+    return BACKSPACE.repeat(was.length - kept) + now.slice(kept).join("");
+}
 /** A path typed the way iTerm types a dropped file: shell characters escaped. */
 const typedPath = (path) => path.replace(/([\s\\'"()&;$`!*?[\]{}<>|#~])/g, "\\$1");
 class TerminalView {
@@ -1436,6 +1448,8 @@ class TerminalView {
         this.term.open(this.screen);
         // The session has one size for all its viewers (the last to resize wins): take it back on focus.
         this.term.textarea?.addEventListener("focus", () => { void this.postSize(); });
+        if (this.term.textarea)
+            this.wireReplacedText(this.term.textarea);
         this.fit.fit();
         this.resizeObserver.observe(this.screen);
         window.visualViewport?.addEventListener("resize", this.fitToKeyboard);
@@ -1607,6 +1621,54 @@ class TerminalView {
         }
         void this.flush();
     }
+    /**
+     * macOS's Vietnamese input sources (Telex, VNI) rewrite the word being typed in place: "vie",
+     * then "e" makes it "viê". WebKit reports that as an insertReplacementText input, which xterm.js
+     * ignores, so only the first letter of each word reached the session. Type the rewrite as
+     * keys instead: Backspace over what changed, then the new letters.
+     *
+     * That relies on xterm's hidden text field holding exactly what was typed just before the
+     * cursor, so it is emptied whenever keys it never saw change the line (`forgetTypedText`).
+     */
+    wireReplacedText(input) {
+        let before = null;
+        let xtermDiffing = false;
+        // Added after xterm.js's own capture listener, so this sees what xterm.js did with the key.
+        input.addEventListener("keydown", (e) => {
+            if (e.defaultPrevented) {
+                // A key xterm.js sent itself (Backspace, arrows, Esc, Tab…): the field missed it. xterm.js has
+                // already sent any composition this key ended, so emptying the field loses nothing.
+                this.forgetTypedText();
+                return;
+            }
+            // After a key an input method handled, xterm.js sends whatever changed in the field on its
+            // next tick: a rewrite landing before then is left to it, or the session would get it twice.
+            if (e.keyCode !== IME_KEY_CODE || e.isComposing)
+                return;
+            xtermDiffing = true;
+            window.setTimeout(() => { xtermDiffing = false; }, 0);
+        }, true);
+        input.addEventListener("beforeinput", (e) => {
+            if (e.inputType === REPLACE_TEXT)
+                before = input.value;
+        });
+        input.addEventListener("input", (e) => {
+            if (!(e instanceof InputEvent) || e.inputType !== REPLACE_TEXT)
+                return;
+            const was = before;
+            before = null;
+            if (was === null || xtermDiffing)
+                return; // without its beforeinput, what it replaced is unknown
+            const keys = retypeKeys(was, input.value);
+            if (keys)
+                this.type(keys);
+        });
+    }
+    /** Keys the hidden text field never saw changed the line: empty it, so it again matches what precedes the cursor. */
+    forgetTypedText() {
+        if (this.term.textarea)
+            this.term.textarea.value = "";
+    }
     /** Shift+Enter starts a new line in the prompt instead of sending it. */
     onKey(e) {
         const shiftEnter = e.key === "Enter" && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
@@ -1621,9 +1683,10 @@ class TerminalView {
     keyBar() {
         return h("div", { class: "term-keys", role: "toolbar", "aria-label": "Phím terminal" }, KEY_BAR.map((k) => {
             const b = h("button", { type: "button", title: k.title, "aria-label": k.title }, k.label);
+            const press = () => { this.type(k.keys(this.term)); this.forgetTypedText(); };
             // Pressed on touch, not on click, and without taking focus: the phone keyboard stays open.
-            b.addEventListener("touchstart", (e) => { e.preventDefault(); this.type(k.keys(this.term)); }, { passive: false });
-            b.addEventListener("click", () => { this.type(k.keys(this.term)); });
+            b.addEventListener("touchstart", (e) => { e.preventDefault(); press(); }, { passive: false });
+            b.addEventListener("click", press);
             return b;
         }));
     }
