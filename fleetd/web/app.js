@@ -1332,6 +1332,8 @@ const RESIZE_DEBOUNCE_MS = 120;
 // back/forward cache) would hold it open. A desktop tab gets a minute for a quick look elsewhere.
 const HIDDEN_GRACE_MS = 60_000;
 const SHIFT_ENTER = "\x1b\r"; // Meta+Enter: a new line in Claude Code's prompt, as in iTerm after /terminal-setup
+const BACKSPACE = "\x7f"; // what xterm.js sends for the Backspace key
+const REPLACE_TEXT = "insertReplacementText";
 const TAB_KEY = "fleet.tab";
 const TERM_FONT = 'Menlo, "SF Mono", Monaco, monospace';
 const TERM_FONT_PX = 13;
@@ -1387,6 +1389,15 @@ function nextKeys(queued) {
     const code = queued.charCodeAt(KEYS_CHUNK - 1);
     return queued.slice(0, code >= 0xd800 && code <= 0xdbff ? KEYS_CHUNK - 1 : KEYS_CHUNK);
 }
+/** Keys that turn a line ending in `before` into one ending in `after`: Backspace over what changed, then the new text. */
+function retypeKeys(before, after) {
+    const was = [...before]; // by code point, so an emoji is erased with one Backspace
+    const now = [...after];
+    let kept = 0;
+    while (kept < was.length && kept < now.length && was[kept] === now[kept])
+        kept++;
+    return BACKSPACE.repeat(was.length - kept) + now.slice(kept).join("");
+}
 /** A path typed the way iTerm types a dropped file: shell characters escaped. */
 const typedPath = (path) => path.replace(/([\s\\'"()&;$`!*?[\]{}<>|#~])/g, "\\$1");
 class TerminalView {
@@ -1436,6 +1447,8 @@ class TerminalView {
         this.term.open(this.screen);
         // The session has one size for all its viewers (the last to resize wins): take it back on focus.
         this.term.textarea?.addEventListener("focus", () => { void this.postSize(); });
+        if (this.term.textarea)
+            this.wireReplacedText(this.term.textarea);
         this.fit.fit();
         this.resizeObserver.observe(this.screen);
         window.visualViewport?.addEventListener("resize", this.fitToKeyboard);
@@ -1606,6 +1619,26 @@ class TerminalView {
             this.sending = false;
         }
         void this.flush();
+    }
+    /**
+     * macOS's Vietnamese input sources (Telex, VNI) rewrite the word being typed in place: "vie",
+     * then "e" makes it "viê". WebKit reports that as an insertReplacementText input, which xterm.js
+     * ignores, so only the first letter of each word reached the session. Type the rewrite as
+     * keys instead: Backspace over what changed, then the new letters.
+     */
+    wireReplacedText(input) {
+        let before = "";
+        input.addEventListener("beforeinput", (e) => {
+            if (e.inputType === REPLACE_TEXT)
+                before = input.value;
+        });
+        input.addEventListener("input", (e) => {
+            if (!(e instanceof InputEvent) || e.inputType !== REPLACE_TEXT)
+                return;
+            const keys = retypeKeys(before, input.value);
+            if (keys)
+                this.type(keys);
+        });
     }
     /** Shift+Enter starts a new line in the prompt instead of sending it. */
     onKey(e) {
