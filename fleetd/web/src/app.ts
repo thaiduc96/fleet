@@ -1377,6 +1377,7 @@ const HIDDEN_GRACE_MS = 60_000;
 const SHIFT_ENTER = "\x1b\r";  // Meta+Enter: a new line in Claude Code's prompt, as in iTerm after /terminal-setup
 const BACKSPACE = "\x7f";      // what xterm.js sends for the Backspace key
 const REPLACE_TEXT = "insertReplacementText";
+const IME_KEY_CODE = 229;      // a key an input method took; xterm.js tests keyCode for it the same way
 const TAB_KEY = "fleet.tab";
 const TERM_FONT = 'Menlo, "SF Mono", Monaco, monospace';
 const TERM_FONT_PX = 13;
@@ -1666,17 +1667,43 @@ class TerminalView {
    * then "e" makes it "viê". WebKit reports that as an insertReplacementText input, which xterm.js
    * ignores, so only the first letter of each word reached the session. Type the rewrite as
    * keys instead: Backspace over what changed, then the new letters.
+   *
+   * That relies on xterm's hidden text field holding exactly what was typed just before the
+   * cursor, so it is emptied whenever keys it never saw change the line (`forgetTypedText`).
    */
   private wireReplacedText(input: HTMLTextAreaElement): void {
-    let before = "";
+    let before: string | null = null;
+    let xtermDiffing = false;
+    // Added after xterm.js's own capture listener, so this sees what xterm.js did with the key.
+    input.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented) {
+        // A key xterm.js sent itself (Backspace, arrows, Esc, Tab…): the field missed it. xterm.js has
+        // already sent any composition this key ended, so emptying the field loses nothing.
+        this.forgetTypedText();
+        return;
+      }
+      // After a key an input method handled, xterm.js sends whatever changed in the field on its
+      // next tick: a rewrite landing before then is left to it, or the session would get it twice.
+      if (e.keyCode !== IME_KEY_CODE || e.isComposing) return;
+      xtermDiffing = true;
+      window.setTimeout(() => { xtermDiffing = false; }, 0);
+    }, true);
     input.addEventListener("beforeinput", (e) => {
       if (e.inputType === REPLACE_TEXT) before = input.value;
     });
     input.addEventListener("input", (e) => {
       if (!(e instanceof InputEvent) || e.inputType !== REPLACE_TEXT) return;
-      const keys = retypeKeys(before, input.value);
+      const was = before;
+      before = null;
+      if (was === null || xtermDiffing) return;  // without its beforeinput, what it replaced is unknown
+      const keys = retypeKeys(was, input.value);
       if (keys) this.type(keys);
     });
+  }
+
+  /** Keys the hidden text field never saw changed the line: empty it, so it again matches what precedes the cursor. */
+  private forgetTypedText(): void {
+    if (this.term.textarea) this.term.textarea.value = "";
   }
 
   /** Shift+Enter starts a new line in the prompt instead of sending it. */
@@ -1693,9 +1720,10 @@ class TerminalView {
   private keyBar(): HTMLDivElement {
     return h("div", { class: "term-keys", role: "toolbar", "aria-label": "Phím terminal" }, KEY_BAR.map((k) => {
       const b = h("button", { type: "button", title: k.title, "aria-label": k.title }, k.label);
+      const press = (): void => { this.type(k.keys(this.term)); this.forgetTypedText(); };
       // Pressed on touch, not on click, and without taking focus: the phone keyboard stays open.
-      b.addEventListener("touchstart", (e) => { e.preventDefault(); this.type(k.keys(this.term)); }, { passive: false });
-      b.addEventListener("click", () => { this.type(k.keys(this.term)); });
+      b.addEventListener("touchstart", (e) => { e.preventDefault(); press(); }, { passive: false });
+      b.addEventListener("click", press);
       return b;
     }));
   }
