@@ -1334,6 +1334,7 @@ const HIDDEN_GRACE_MS = 60_000;
 const SHIFT_ENTER = "\x1b\r"; // Meta+Enter: a new line in Claude Code's prompt, as in iTerm after /terminal-setup
 const BACKSPACE = "\x7f"; // what xterm.js sends for the Backspace key
 const REPLACE_TEXT = "insertReplacementText";
+const PASTE_TEXT = "insertFromPaste";
 const IME_KEY_CODE = 229; // a key an input method took; xterm.js tests keyCode for it the same way
 const TAB_KEY = "fleet.tab";
 const TERM_FONT = 'Menlo, "SF Mono", Monaco, monospace';
@@ -1399,6 +1400,14 @@ function retypeKeys(before, after) {
         kept++;
     return BACKSPACE.repeat(was.length - kept) + now.slice(kept).join("");
 }
+/** Whether a key edits the text before the cursor: a character, a key an input method took, or Backspace over `text`. */
+function editsText(e, text) {
+    if (e.ctrlKey || e.altKey || e.metaKey)
+        return false;
+    if (e.keyCode === IME_KEY_CODE || e.key === "Dead")
+        return true;
+    return e.key === "Backspace" ? text !== "" : [...e.key].length === 1;
+}
 /** A path typed the way iTerm types a dropped file: shell characters escaped. */
 const typedPath = (path) => path.replace(/([\s\\'"()&;$`!*?[\]{}<>|#~])/g, "\\$1");
 class TerminalView {
@@ -1449,7 +1458,7 @@ class TerminalView {
         // The session has one size for all its viewers (the last to resize wins): take it back on focus.
         this.term.textarea?.addEventListener("focus", () => { void this.postSize(); });
         if (this.term.textarea)
-            this.wireReplacedText(this.term.textarea);
+            this.wireTyping(this.term.textarea);
         this.fit.fit();
         this.resizeObserver.observe(this.screen);
         window.visualViewport?.addEventListener("resize", this.fitToKeyboard);
@@ -1622,28 +1631,67 @@ class TerminalView {
         void this.flush();
     }
     /**
-     * macOS's Vietnamese input sources (Telex, VNI) rewrite the word being typed in place: "vie",
-     * then "e" makes it "viê". WebKit reports that as an insertReplacementText input, which xterm.js
-     * ignores, so only the first letter of each word reached the session. Type the rewrite as
-     * keys instead: Backspace over what changed, then the new letters.
+     * Input methods that rewrite the word being typed (Vietnamese Telex: "vie", then "e" makes it
+     * "viê") do it in xterm's hidden text field. The rewrite is typed as keys: Backspace over what
+     * changed, then the new letters.
      *
-     * That relies on xterm's hidden text field holding exactly what was typed just before the
-     * cursor, so it is emptied whenever keys it never saw change the line (`forgetTypedText`).
+     * That relies on the field holding exactly what was typed just before the cursor, so it is
+     * emptied whenever keys it never saw change the line (`forgetTypedText`).
+     */
+    wireTyping(input) {
+        // Added after xterm.js's own capture listener, so this sees what xterm.js did with the key.
+        input.addEventListener("keydown", (e) => {
+            // A key xterm.js sent itself (Backspace, arrows, Esc, Tab…): the field missed it. xterm.js has
+            // already sent any composition this key ended, so emptying the field loses nothing.
+            if (e.defaultPrevented)
+                this.forgetTypedText();
+        }, true);
+        if (isTouchScreen())
+            this.wireTouchKeyboard(input);
+        else
+            this.wireReplacedText(input);
+    }
+    /**
+     * iOS's Vietnamese keyboard rewrites with a plain delete and insert, no composition, and only
+     * finds letters to put a mark on if they are in the field. xterm.js sends a letter at keydown and
+     * keeps it out of the field, so "viee" stayed "viee". Here the keyboard edits the field, xterm.js
+     * sees none of it, and every change to the field is typed as keys.
+     */
+    wireTouchKeyboard(input) {
+        let before = "";
+        // Captured on the parent, ahead of xterm.js's listeners on the field itself.
+        const intercept = (type, listener) => {
+            this.screen.addEventListener(type, listener, true);
+        };
+        intercept("keydown", (e) => { if (editsText(e, input.value))
+            e.stopPropagation(); });
+        for (const type of ["keypress", "compositionstart", "compositionupdate", "compositionend"]) {
+            intercept(type, (e) => { e.stopPropagation(); });
+        }
+        intercept("beforeinput", () => { before = input.value; });
+        intercept("input", (e) => {
+            e.stopPropagation();
+            if (e instanceof InputEvent && e.inputType === PASTE_TEXT) {
+                this.forgetTypedText(); // xterm.js sent it on the paste event, before the field got it
+                return;
+            }
+            const keys = retypeKeys(before, input.value);
+            if (keys)
+                this.term.input(keys);
+        });
+    }
+    /**
+     * WebKit reports a rewrite by macOS's Vietnamese input sources (Telex, VNI) as an
+     * insertReplacementText input, which xterm.js ignores: only the first letter of each word
+     * reached the session.
      */
     wireReplacedText(input) {
         let before = null;
         let xtermDiffing = false;
-        // Added after xterm.js's own capture listener, so this sees what xterm.js did with the key.
         input.addEventListener("keydown", (e) => {
-            if (e.defaultPrevented) {
-                // A key xterm.js sent itself (Backspace, arrows, Esc, Tab…): the field missed it. xterm.js has
-                // already sent any composition this key ended, so emptying the field loses nothing.
-                this.forgetTypedText();
-                return;
-            }
             // After a key an input method handled, xterm.js sends whatever changed in the field on its
             // next tick: a rewrite landing before then is left to it, or the session would get it twice.
-            if (e.keyCode !== IME_KEY_CODE || e.isComposing)
+            if (e.defaultPrevented || e.keyCode !== IME_KEY_CODE || e.isComposing)
                 return;
             xtermDiffing = true;
             window.setTimeout(() => { xtermDiffing = false; }, 0);

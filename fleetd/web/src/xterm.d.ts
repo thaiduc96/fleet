@@ -28,6 +28,8 @@ declare class Terminal implements XtermDisposable {
   readonly unicode: { activeVersion: string };
   open(parent: HTMLElement): void;
   write(data: string): void;
+  /** Send `data` as if typed: scrolls to the prompt and fires onData. */
+  input(data: string): void;
   reset(): void;
   focus(): void;
   loadAddon(addon: XtermAddon): void;
