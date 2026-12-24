@@ -101,6 +101,8 @@ The new machine introduces itself and learns about every other machine; the rest
 ### Your phone
 Install Tailscale on the phone and open `https://<your-mac>.<tailnet>.ts.net` in Safari. Choose *Share → Add to Home Screen*: Fleet installs as a web app with its own icon that opens full screen, without Safari's toolbars, and always runs the dashboard version of the Mac it points at: after an update an open dashboard reloads itself as soon as nothing you typed would be lost. Sign in once inside the installed app with the fleet token (it keeps its own storage, separate from Safari).
 
+The address follows the Mac's name in Tailscale. If that name changes (macOS adds a number when it sees a name clash on the network), Fleet publishes itself under the new name within a minute and shows the address in **Cài đặt…** (*Settings*); the phone and the other Macs keep the old address until you point them at the new one. `tailscale set --hostname=<name>` pins the name so the address never changes.
+
 ### Coming from the script install
 Earlier versions were installed with `install.sh` and `bin/fleet`. Just run the installer above: Fleet.app reuses `~/.fleet`, the token in the Keychain, your machines and keep-awake settings, and `tailscale serve`. It replaces the old `com.fleet.fleetd` LaunchAgent only after its own fleetd is confirmed running, and restores it otherwise.
 

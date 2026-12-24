@@ -11,7 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var statusItem: NSStatusItem!
     private var summary: FleetSummary?
     private var lastError: String?
+    /// Why other devices cannot reach this Mac, when re-publishing it failed.
+    private var addressProblem: String?
     private var timer: Timer?
+    private var addressTimer: Timer?
+    private static let addressCheckInterval: TimeInterval = 60
     private var windows: [String: NSWindow] = [:]
     private var polling = false
     private var sigterm: DispatchSourceSignal?
@@ -53,7 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             if Env.managesSystem { await Shell.background { LoginItem.install() } }
             if Setup.isConfigured {
-                await Setup.syncOwnURL()
+                await syncAddress()
             } else {
                 showOnboarding()
             }
@@ -62,6 +66,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.tick() }
+        }
+        // The Mac can be renamed at any time, and its tailnet address changes with it.
+        addressTimer = Timer.scheduledTimer(withTimeInterval: Self.addressCheckInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.syncAddress() }
         }
         // First update check a minute after start, then every 6 hours (in tick).
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
@@ -155,6 +163,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         render()
     }
 
+    private func syncAddress() async {
+        guard Setup.isConfigured else { return }
+        do {
+            try await Setup.syncOwnURL()
+            addressProblem = nil
+        } catch {
+            // When it is fleetd that does not answer, tick() reports it and the next check retries.
+            addressProblem = (error as? Setup.Failure)?.message
+        }
+    }
+
     private func autoUpdate(force: Bool) async {
         let enabled = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true
         guard force || enabled else { updater.lastCheck = Date(); return }
@@ -201,6 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             _ = add(lastError.map { "Chưa kết nối: \($0)" } ?? "Đang khởi động…", nil, enabled: false)
         }
         if case .unavailable(let why) = backend.mode { _ = add("⚠︎ \(why)", nil, enabled: false) }
+        if let addressProblem { _ = add("⚠︎ \(addressProblem)", nil, enabled: false) }
         menu.addItem(.separator())
         _ = add("Mở dashboard", #selector(openDashboard), key: "d")
         _ = add("Mời máy mới…", #selector(openInvite), enabled: Setup.isConfigured)

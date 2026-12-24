@@ -38,7 +38,7 @@ enum Setup {
     static func run(choice: Choice, machine: String, label: String, keepAwakeOnAC: Bool,
                     backend: Backend, progress: @escaping @Sendable (String) -> Void) async throws {
         let ts = await Shell.background { Tailscale.status() }
-        guard ts.running, let myURL = ts.url else {
+        guard ts.running, let host = ts.dnsName, let myURL = ts.url else {
             throw Failure(message: "Tailscale chưa chạy. Mở app Tailscale, đăng nhập, rồi thử lại.")
         }
         try FileManager.default.createDirectory(at: Env.fleetHome, withIntermediateDirectories: true)
@@ -87,7 +87,7 @@ enum Setup {
         progress("Bật tailscale serve…")
         let port = Env.port
         let serveError: String? = await Shell.background {
-            Tailscale.serving(port: port) ? nil : Tailscale.serve(port: port)
+            Tailscale.forwarding(host: host, port: port) == .currentName ? nil : Tailscale.serve(host: host, port: port)
         }
         if let err = serveError {
             throw Failure(message: "Chưa mở được Fleet cho tailnet: \(err)\n"
@@ -114,14 +114,25 @@ enum Setup {
         progress("Xong")
     }
 
-    /// On every start: keep fleetd's idea of our URL in sync with Tailscale (off the main thread).
-    static func syncOwnURL() async {
+    /// Keep our tailnet address working when the Mac is renamed: publish fleetd under the new
+    /// name and tell it its URL. A `tailscale serve` that the owner turned off stays off.
+    /// Throws `Failure` when publishing fails, and the client's error when fleetd does not answer.
+    static func syncOwnURL() async throws {
         let port = Env.port
-        let url: String? = await Shell.background {
-            let ts = Tailscale.status()
-            return ts.running && Tailscale.serving(port: port) ? ts.url : nil
+        let ts = await Shell.background { Tailscale.status() }
+        guard ts.running, let host = ts.dnsName, let url = ts.url else { return }
+        switch await Shell.background({ Tailscale.forwarding(host: host, port: port) }) {
+        case .currentName: break
+        case .off: return
+        case .oldNameOnly:
+            if let err = await Shell.background({ Tailscale.serve(host: host, port: port) }) {
+                throw Failure(message: "Máy đã đổi tên thành \(host) "
+                                     + "nhưng chưa mở lại được Fleet cho tailnet: \(err)")
+            }
         }
-        guard let url, let token = TokenStore.read() else { return }
-        try? await FleetClient(token: token).settings(url: url)
+        guard let token = TokenStore.read() else { return }
+        let client = FleetClient(token: token)
+        guard try await client.local()["url"] as? String != url else { return }
+        try await client.settings(url: url)
     }
 }
