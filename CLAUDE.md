@@ -31,7 +31,7 @@ Releasing: bump `VERSION`, merge to `main`, then `scripts/release.sh` on the mac
 
 ## Architecture
 
-- `app/` — Swift package. `FleetCore` is pure, unit-tested logic (invite codes, versions, release parsing, update signature, fleet summary). `Fleet` is the menu bar app: `Backend.swift` runs the bundled Python fleetd as a child (so macOS privacy prompts are attributed to Fleet.app), plus onboarding, invites, Keychain token, self-updater, LaunchAgent `com.fleet.app`, and a WKWebView dashboard window.
+- `app/` — Swift package. `FleetCore` is pure, unit-tested logic (invite codes, versions, release parsing, update signature, `tailscale serve` status, fleet summary). `Fleet` is the menu bar app: `Backend.swift` runs the bundled Python fleetd as a child (so macOS privacy prompts are attributed to Fleet.app), plus onboarding, invites, Keychain token, self-updater, LaunchAgent `com.fleet.app`, and a WKWebView dashboard window.
 - `fleetd/main.py` — `create_app(...)` builds the FastAPI app. All I/O dependencies (claude CLI, peer HTTP client, clocks, sleep, process spawn, git, attacher, health) are injected parameters; tests pass fakes through this factory.
 - **Claude Code internals are isolated** in `claude_cli.py` (`claude agents --json`, `~/.claude/jobs/*/state.json`, roster), `transcripts.py` (`~/.claude/projects/**/<sid>.jsonl`, parsed defensively, tail only) and `handoff.py` (on-disk session layout). A Claude Code change should only need fixes there.
 - `snapshot.py` builds this machine's snapshot; `peers.py` fetches other machines' snapshots, caches the last good one in `~/.fleet/cache/` so offline machines still show, and gossips peer lists. `/api/fleet` merges them. Every `/api/m/<machine>/…` route proxies the same operation to another machine.

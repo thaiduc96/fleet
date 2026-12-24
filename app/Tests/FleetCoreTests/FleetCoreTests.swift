@@ -136,6 +136,83 @@ func garbageSignatureIsRejected(sig: String) {
     #expect(Release.checksum(for: "Fleet-1.2.0.zip", in: "xyz  Fleet-1.2.0.zip\n") == nil)
 }
 
+// ---------------------------------------------------------------- ServeConfig
+/// `tailscale serve status --json` for one HTTPS root handler.
+private func serveStatus(hostPort: String, proxy: String) -> Data {
+    Data("""
+    {"TCP":{"443":{"HTTPS":true}},
+     "Web":{"\(hostPort)":{"Handlers":{"/":{"Proxy":"\(proxy)"}}}}}
+    """.utf8)
+}
+
+@Test func serveForwardsUnderTheCurrentName() throws {
+    let config = try ServeConfig.parse(serveStatus(hostPort: "mac.t.ts.net:443", proxy: "http://127.0.0.1:7777"))
+
+    #expect(config.forwarding(host: "mac.t.ts.net", previousHost: nil, port: 7777) == .currentName)
+}
+
+@Test func serveForwardsOnlyUnderTheOldNameAfterARename() throws {
+    let config = try ServeConfig.parse(serveStatus(hostPort: "mac.t.ts.net:443", proxy: "http://127.0.0.1:7777"))
+
+    #expect(config.forwarding(host: "mac-2.t.ts.net", previousHost: "mac.t.ts.net", port: 7777) == .oldNameOnly)
+}
+
+@Test(arguments: [
+    "mac-2.t.ts.net",  // turned off under the name it still has
+    "mac-3.t.ts.net",  // turned off, then renamed once more
+])
+func serveTurnedOffAfterARenameStaysOff(host: String) throws {
+    let leftover = try ServeConfig.parse(serveStatus(hostPort: "mac.t.ts.net:443", proxy: "http://127.0.0.1:7777"))
+
+    #expect(leftover.forwarding(host: host, previousHost: "mac-2.t.ts.net", port: 7777) == .off)
+}
+
+@Test func serveCurrentNameWinsOverALeftoverOldName() throws {
+    let config = try ServeConfig.parse(Data("""
+    {"Web":{"mac.t.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7777"}}},
+            "mac-2.t.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7777"}}}}}
+    """.utf8))
+
+    #expect(config.forwarding(host: "mac-2.t.ts.net", previousHost: "mac.t.ts.net", port: 7777) == .currentName)
+}
+
+@Test func serveLeavesAnotherServiceOnTheCurrentNameAlone() throws {
+    let config = try ServeConfig.parse(Data("""
+    {"Web":{"mac.t.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7777"}}},
+            "mac-2.t.ts.net:443":{"Handlers":{"/":{"Text":"hello"}}}}}
+    """.utf8))
+
+    #expect(config.forwarding(host: "mac-2.t.ts.net", previousHost: "mac.t.ts.net", port: 7777) == .off)
+}
+
+@Test func serveTargetMayEndWithASlash() throws {
+    let config = try ServeConfig.parse(serveStatus(hostPort: "mac.t.ts.net:443", proxy: "http://127.0.0.1:7777/"))
+
+    #expect(config.forwarding(host: "mac.t.ts.net", previousHost: nil, port: 7777) == .currentName)
+}
+
+@Test(arguments: [
+    ("mac.t.ts.net:443", "http://127.0.0.1:77771"),       // another port that starts with ours
+    ("mac.t.ts.net:443", "http://127.0.0.1:7777/other"),  // only a part of fleetd
+    ("mac.t.ts.net:8443", "http://127.0.0.1:7777"),       // not where the dashboard URL points
+])
+func serveIgnoresUnrelatedForwards(hostPort: String, proxy: String) throws {
+    let config = try ServeConfig.parse(serveStatus(hostPort: hostPort, proxy: proxy))
+
+    #expect(config.forwarding(host: "mac.t.ts.net", previousHost: nil, port: 7777) == .off)
+}
+
+@Test(arguments: ["{}", "null"])
+func serveIsOffWhenNothingIsConfigured(status: String) throws {
+    let config = try ServeConfig.parse(Data(status.utf8))
+
+    #expect(config.forwarding(host: "mac.t.ts.net", previousHost: "mac.t.ts.net", port: 7777) == .off)
+}
+
+@Test func serveStatusThatIsNotJSONIsAnError() {
+    #expect(throws: DecodingError.self) { try ServeConfig.parse(Data("No serve config".utf8)) }
+}
+
 // ---------------------------------------------------------------- FleetSummary
 private func summary(_ json: String) throws -> FleetSummary {
     try JSONDecoder().decode(FleetSummary.self, from: Data(json.utf8))
