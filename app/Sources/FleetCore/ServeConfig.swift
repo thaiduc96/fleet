@@ -8,7 +8,7 @@ import Foundation
 public struct ServeConfig: Decodable, Sendable {
     public enum Forwarding: Sendable, Equatable {
         case currentName
-        /// fleetd was published, then the Mac got another name.
+        /// fleetd is still published under its previous name, and the current one is free.
         case oldNameOnly
         /// Not published, or the current name belongs to another service.
         case off
@@ -24,6 +24,12 @@ public struct ServeConfig: Decodable, Sendable {
         let proxy: String?
 
         enum CodingKeys: String, CodingKey { case proxy = "Proxy" }
+
+        func forwards(toLocalPort port: Int) -> Bool {
+            guard let target = proxy.flatMap(URLComponents.init(string:)) else { return false }
+            return target.scheme == "http" && target.host == "127.0.0.1" && target.port == port
+                && ["", "/"].contains(target.path)
+        }
     }
 
     /// The port of the plain `https://<host>` URL that other devices open.
@@ -34,19 +40,23 @@ public struct ServeConfig: Decodable, Sendable {
 
     enum CodingKeys: String, CodingKey { case web = "Web" }
 
+    /// `null` is a valid status too: nothing was ever served.
     public static func parse(_ json: Data) throws -> ServeConfig {
-        try JSONDecoder().decode(ServeConfig.self, from: json)
+        try JSONDecoder().decode(ServeConfig?.self, from: json) ?? ServeConfig(web: nil)
     }
 
-    public func forwarding(host: String, port: Int) -> Forwarding {
-        let sites = web ?? [:]
-        let fleetd = "http://127.0.0.1:\(port)"
-        if let current = sites["\(host):\(Self.httpsPort)"]?.handlers?["/"] {
-            return current.proxy == fleetd ? .currentName : .off
+    /// `previousHost` is the name fleetd was last published under. Entries of other names do not
+    /// count: `tailscale serve … off` only removes the current name's entry, so older ones
+    /// outlive a serve that the owner turned off.
+    public func forwarding(host: String, previousHost: String?, port: Int) -> Forwarding {
+        if let current = rootHandler(of: host) {
+            return current.forwards(toLocalPort: port) ? .currentName : .off
         }
-        let isUnderOldName = sites.contains { address, site in
-            address.hasSuffix(":\(Self.httpsPort)") && site.handlers?["/"]?.proxy == fleetd
-        }
-        return isUnderOldName ? .oldNameOnly : .off
+        let previous = previousHost.flatMap(rootHandler(of:))
+        return previous?.forwards(toLocalPort: port) == true ? .oldNameOnly : .off
+    }
+
+    private func rootHandler(of host: String) -> Handler? {
+        web?["\(host):\(Self.httpsPort)"]?.handlers?["/"]
     }
 }
